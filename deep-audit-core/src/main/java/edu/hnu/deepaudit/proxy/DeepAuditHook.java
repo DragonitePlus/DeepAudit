@@ -22,7 +22,6 @@ import java.util.regex.Pattern;
 public class DeepAuditHook implements SQLExecutionHook {
 
     private final DeepAuditFactory factory = DeepAuditFactory.getInstance();
-
     private final RiskStateMachine riskStateMachine = factory.getRiskStateMachine();
     private final AnomalyDetectionService anomalyDetectionService = factory.getAnomalyDetectionService();
     private final DlpEngine dlpEngine = factory.getDlpEngine();
@@ -39,77 +38,63 @@ public class DeepAuditHook implements SQLExecutionHook {
         String userId = resolveUserId(sql);
         if (userId == null) userId = "unknown";
 
-        long startTime = System.currentTimeMillis();
-
         try {
-            // 0. 黑名单检查 (极速)
-            String action = riskStateMachine.checkStatus(userId, 0);
-            if ("BLOCK".equals(action)) {
-                throw new RuntimeException("DeepAudit Risk Control: User " + userId + " is blocked!");
-            }
-
-            // 1. AST 解析 (事前)
+            // 1. 获取【当前 SQL】的独立风险分
             SqlDeepAnalyzer.SqlFeatures astFeatures = SqlDeepAnalyzer.analyze(sql);
+            int currentSqlRisk = (int) anomalyDetectionService.detectRisk(userId, LocalDateTime.now(), sql, astFeatures);
 
-            // 2. 实时 AI 风控检测 (Pre-Execution Check)
-            // 注意：此时 duration=0，行数未知，完全依赖 SQL 结构和频率特征
-            int aiRiskScore = (int) anomalyDetectionService.detectRisk(
-                    userId, LocalDateTime.now(), sql, astFeatures
-            );
+            // 2. 交互状态机，获取【全局累积】风险
+            // 调用重构后的方法
+            String[] stateResult = riskStateMachine.checkStatusWithScore(userId, currentSqlRisk);
+            String currentState = stateResult[0]; // 状态机中的等级
+            int totalRiskScore = (int) Double.parseDouble(stateResult[1]); // Redis 里的累积总分
+            String action = stateResult[2]; // 建议动作
 
-            // 3. 敏感表检查 (DLP)
-            int dlpRiskScore = dlpEngine.calculateRiskScore(astFeatures.tableNames);
+            // 3. 规范化日志：第一段 - 检测明细
+            System.out.println(String.format(
+                    "[DETECTION] User: %-12s | Current SQL Risk: %-3d | SQL: %s",
+                    userId, currentSqlRisk, truncateSql(sql)
+            ));
 
-            // 4. 综合评分 & 阻断决策
-            int finalRiskScore = Math.max(dlpRiskScore, aiRiskScore);
+            // 4. 规范化日志：第二段 - 画像状态
+            System.out.println(String.format(
+                    "[STATE]     User: %-12s | Total Accum Score: %-3d | Status: %s",
+                    userId, totalRiskScore, currentState
+            ));
 
-            // 🔥 阻断阈值：80分 (Block Threshold)
-            if (finalRiskScore >= 80) {
-                // 记录阻断日志
-                String tableNames = String.join(",", astFeatures.tableNames);
-                logAudit(userId, sql, "BLOCK", "Risk Score: " + finalRiskScore, finalRiskScore, astFeatures, tableNames);
+            // 5. 最终裁决逻辑
+            if ("BLOCK".equals(action)) {
+                // 特殊逻辑：如果是被状态机“封禁”的（即单次分不高但总分高），日志要有区别
+                String reason = (currentSqlRisk >= 80) ? "Single High Risk" : "Account Blocked";
 
-                System.err.println(String.format("🛑 BLOCKING SQL [User: %s] Risk: %d | SQL: %s", userId, finalRiskScore, sql));
-                throw new RuntimeException("DeepAudit Risk Control: High Risk Action Detected (Score: " + finalRiskScore + ")");
+                System.err.println(String.format(
+                        "🛑 [VERDICT] BLOCKING -> User: %s | Final Action: %s | Reason: %s",
+                        userId, action, reason
+                ));
+
+                logAudit(userId, sql, "BLOCK", reason, totalRiskScore, astFeatures, "unknown");
+                throw new RuntimeException("DeepAudit Blocked: Total Risk Score (" + totalRiskScore + ") too high.");
             }
 
-            // 保存上下文供 finishSuccess 使用 (避免重复计算)
-            AUDIT_CONTEXT.set(new AuditContext(userId, sql, startTime, finalRiskScore, astFeatures));
+            AUDIT_CONTEXT.set(new AuditContext(userId, sql, System.currentTimeMillis(), totalRiskScore, astFeatures));
 
         } catch (RuntimeException e) {
-            AUDIT_CONTEXT.remove();
-            throw e; // 抛出异常以阻断执行
+            throw e;
         } catch (Exception e) {
-            // 兜底：如果检测过程报错，原则上放行但记录错误，或者选择阻断
-            System.err.println("DeepAudit Detection Error: " + e.getMessage());
-            AUDIT_CONTEXT.set(new AuditContext(userId, sql, startTime, 0, null));
+            System.err.println("[ERROR] DeepAudit Engine: " + e.getMessage());
         }
     }
 
     @Override
     public void finishSuccess() {
-        try {
-            AuditContext context = AUDIT_CONTEXT.get();
-            if (context != null) {
-                // 如果 start 中发生异常被阻断，不会走到这里
-                // 能走到这里说明是 PASS 的请求
-
-                String tableNames = "unknown";
-                SqlDeepAnalyzer.SqlFeatures ast = context.astFeatures;
-
-                if (ast != null && ast.tableNames != null) {
-                    tableNames = String.join(",", ast.tableNames);
-                }
-
-                // 打印通过日志
-                System.out.println(String.format(
-                        "✅ PASS [User: %s] Risk: %d | SQL: %s",
-                        context.userId, context.riskScore, context.sql
-                ));
-
-                logAudit(context.userId, context.sql, "PASS", null, context.riskScore, ast, tableNames);
-            }
-        } finally {
+        AuditContext context = AUDIT_CONTEXT.get();
+        if (context != null) {
+            // 规范化日志：第三段 - 通过裁决
+            System.out.println(String.format(
+                    "✅ [VERDICT] PASS     -> User: %s | Standing Total Risk: %d",
+                    context.userId, context.riskScore
+            ));
+            logAudit(context.userId, context.sql, "PASS", null, context.riskScore, context.astFeatures, "unknown");
             AUDIT_CONTEXT.remove();
         }
     }
@@ -160,28 +145,22 @@ public class DeepAuditHook implements SQLExecutionHook {
         }).start();
     }
 
+    private String truncateSql(String sql) {
+        if (sql == null) return "";
+        return sql.length() > 60 ? sql.substring(0, 60) + "..." : sql;
+    }
+
     private String resolveUserId(String sql) {
         if (sql == null) return null;
         Matcher matcher = USER_ID_HINT_PATTERN.matcher(sql);
-        if (matcher.find()) {
-            return matcher.group(1).trim();
-        }
+        if (matcher.find()) return matcher.group(1).trim();
         return null;
     }
 
     private static class AuditContext {
-        String userId;
-        String sql;
-        long startTime;
-        int riskScore;
-        SqlDeepAnalyzer.SqlFeatures astFeatures;
-
+        String userId; String sql; long startTime; int riskScore; SqlDeepAnalyzer.SqlFeatures astFeatures;
         public AuditContext(String userId, String sql, long startTime, int riskScore, SqlDeepAnalyzer.SqlFeatures astFeatures) {
-            this.userId = userId;
-            this.sql = sql;
-            this.startTime = startTime;
-            this.riskScore = riskScore;
-            this.astFeatures = astFeatures;
+            this.userId = userId; this.sql = sql; this.startTime = startTime; this.riskScore = riskScore; this.astFeatures = astFeatures;
         }
     }
 }

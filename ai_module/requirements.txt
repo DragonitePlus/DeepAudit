@@ -6,3 +6,4 @@ numpy
 skl2onnx
 onnx
 protobuf==3.20.2
+redis

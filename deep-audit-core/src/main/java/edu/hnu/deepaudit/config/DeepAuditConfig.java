@@ -76,7 +76,7 @@ public class DeepAuditConfig {
 
     // AI
     public String getAiServiceUrl() { return getProperty("deepaudit.ai.url", "http://localhost:5000/predict_risk"); }
-    public String getModelPath() { return modelPathOverride != null ? modelPathOverride : "D:/Code/DeepAudit/models/deep_audit_iso_forest.onnx"; }
+    public String getModelPath() { return modelPathOverride != null ? modelPathOverride : "C://Code/DeepAudit/models/deep_audit_iso_forest.onnx"; }
     
     // Risk
     public double getDecayRate() { return decayRateOverride != null ? decayRateOverride : getDoubleProperty("deepaudit.risk.decay-rate", 0.1); }

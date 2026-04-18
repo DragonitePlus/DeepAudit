@@ -106,10 +106,10 @@ public class RiskStateMachine {
         }, "DeepAudit-Config-Subscriber").start();
     }
 
-    public String checkStatus(String userId, int currentRiskScore) {
+    public String[] checkStatusWithScore(String userId, int currentRiskScore) {
         if (jedisPool == null || config == null) {
             log.warn("RiskStateMachine not initialized. Defaulting to ALLOW.");
-            return "ALLOW";
+            return new String[]{"NORMAL", "0", "ALLOW"};
         }
 
         String profileKey = PROFILE_KEY_PREFIX + userId;
@@ -118,21 +118,20 @@ public class RiskStateMachine {
 
         try (Jedis jedis = jedisPool.getResource()) {
             if (luaScriptSha == null) {
-                // Retry loading script if SHA is missing (e.g. Redis restart)
                 init();
-                if (luaScriptSha == null) return "ALLOW";
+                if (luaScriptSha == null) return new String[]{"NORMAL", "0", "ALLOW"};
             }
-            
-            Object resultObj = jedis.evalsha(luaScriptSha, 
-                Arrays.asList(profileKey, windowKey), 
-                Arrays.asList(
-                    String.valueOf(currentRiskScore),
-                    String.valueOf(now),
-                    String.valueOf(config.getDecayRate()),
-                    String.valueOf(config.getObservationThreshold()),
-                    String.valueOf(config.getBlockThreshold()),
-                    String.valueOf(config.getWindowTtl())
-                )
+
+            Object resultObj = jedis.evalsha(luaScriptSha,
+                    Arrays.asList(profileKey, windowKey),
+                    Arrays.asList(
+                            String.valueOf(currentRiskScore),
+                            String.valueOf(now),
+                            String.valueOf(config.getDecayRate()),
+                            String.valueOf(config.getObservationThreshold()),
+                            String.valueOf(config.getBlockThreshold()),
+                            String.valueOf(config.getWindowTtl())
+                    )
             );
 
             if (resultObj instanceof List) {
@@ -141,21 +140,21 @@ public class RiskStateMachine {
                     String state = (String) result.get(0);
                     String scoreStr = (String) result.get(1);
                     String action = (String) result.get(2);
-                    
+
                     double score = Double.parseDouble(scoreStr);
-                    
-                    // Async persist
+
+                    // 异步持久化到 MySQL
                     CompletableFuture.runAsync(() -> persistRiskProfile(userId, (int)score, state));
-                    
-                    return action;
+
+                    // 返回包含完整信息的数组
+                    return new String[]{state, scoreStr, action};
                 }
             }
         } catch (Exception e) {
             log.error("Error executing risk script", e);
-            // On error, fail open (ALLOW) to avoid blocking legitimate traffic due to infrastructure issues
         }
 
-        return "ALLOW";
+        return new String[]{"NORMAL", "0", "ALLOW"};
     }
 
     private void persistRiskProfile(String userId, int score, String state) {

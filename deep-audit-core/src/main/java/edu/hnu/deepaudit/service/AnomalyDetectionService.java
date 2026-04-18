@@ -66,9 +66,9 @@ public class AnomalyDetectionService {
      * Synchronous Risk Detection using Hybrid Scoring (AI + Rules)
      */
     public double detectRisk(String userId, LocalDateTime eventTime, String sql, SqlDeepAnalyzer.SqlFeatures astFeatures) {
+        // 如果模型未加载，直接依靠独立的规则兜底返回分数
         if (session == null) {
-            // 如果模型未加载，依靠规则兜底
-            return calculateRuleBasedRisk(sql, astFeatures, 0.0);
+            return calculateRuleBasedRisk(sql, astFeatures);
         }
 
         try {
@@ -106,31 +106,32 @@ public class AnomalyDetectionService {
                 float[][] scores = (float[][]) result.get(1).getValue();
                 float rawScore = scores[0][0]; // Isolation Forest Score (typically -0.5 to 0.5)
 
-                // =========================================================
-                // 🔥 核心修正：混合评分逻辑 (Hybrid Scoring)
-                // =========================================================
-
-                double finalRisk = 0.0;
-
-                // A. AI 模型打分 (大幅增强敏感度)
+                // 核心逻辑修改：分段式风险评估
+                double aiRisk = 0.0;
                 if (rawScore < 0) {
-                    // 只要是负数(异常)，起步就是 40 分。越负越危险。
-                    // 例如 -0.03 -> 40 + 9 = 49 (观察)
-                    // 例如 -0.20 -> 40 + 60 = 100 (阻断)
-                    finalRisk = 40.0 + (Math.abs(rawScore) * 300.0);
-                } else if (rawScore < 0.2) {
-                    // 0 到 0.2 之间可能是边界
-                    finalRisk = 20.0 + (0.2 - rawScore) * 100.0;
+                    // 🔴 异常分支：采用平滑增长。轻微异常(0 ~ -0.05)给分极低，严重异常才给高分。
+                    // rawScore 通常在 -0.5 到 0 之间
+                    aiRisk = 10.0 + (Math.abs(rawScore) * 150.0);
+                } else {
+                    // 🟢 正常分支：背景噪音极低化 (0.1 ~ 0.5 分)
+                    aiRisk = Math.max(0.1, 0.5 - (rawScore * 1.0));
                 }
 
-                // B. 硬规则兜底 (Safety Net)
-                finalRisk = calculateRuleBasedRisk(sql, astFeatures, finalRisk);
+// 🔥 行为补偿：将频率阈值调高至 30 (人类操作的安全边界)
+                if (freq > 30) {
+                    // 超过 30 次后才开始指数增长，让扫描器无处遁形
+                    aiRisk += Math.pow(1.3, (freq - 30));
+                }
 
-                // 归一化到 0-100
-                finalRisk = Math.min(100.0, Math.max(0.0, finalRisk));
+// 混合决策
+                double ruleRisk = calculateRuleBasedRisk(sql, astFeatures);
+                double finalRisk = Math.max(aiRisk, ruleRisk);
+                finalRisk = Math.min(100.0, finalRisk);
 
-                log.info("AI Anomaly Detected - User: {}, RawScore: {}, CalculatedRisk: {}", userId, rawScore, finalRisk);
+                log.info("AI Anomaly Detected - User: {}, RawScore: {}, RuleRisk: {}, AiRisk: {}, FinalRisk: {}", userId, rawScore, ruleRisk, aiRisk, finalRisk);
 
+                // 注意：如果 Hook 类在后续调用了 lua 脚本（它负责累积并记录），此处不需要手动 hincrByFloat，
+                // 否则会导致双倍计分。此处保留原有逻辑防止其他模块依赖，建议后续排查。
                 if (finalRisk > 0) {
                     updateRiskState(userId, finalRisk);
                 }
@@ -138,38 +139,40 @@ public class AnomalyDetectionService {
                 return finalRisk;
             }
         } catch (Exception e) {
-            log.error("AI Inference Failed", e);
-            return calculateRuleBasedRisk(sql, astFeatures, 0.0); // Fallback to rules
+            log.error("AI Inference Failed, falling back to Safety Net Rules.", e);
+            // 模型推理异常时，返回硬规则底线分
+            return calculateRuleBasedRisk(sql, astFeatures);
         }
     }
 
     /**
-     * 规则引擎兜底：确保高危特征必死
+     * 🟢 独立的规则引擎兜底：返回该操作的硬性底线分
      */
-    private double calculateRuleBasedRisk(String sql, SqlDeepAnalyzer.SqlFeatures ast, double currentRisk) {
+    private double calculateRuleBasedRisk(String sql, SqlDeepAnalyzer.SqlFeatures ast) {
         String lowerSql = sql.toLowerCase();
+        double ruleRisk = 0.0;
 
-        // 规则 1: 注入必杀 (1=1)
+        // 规则 1: 注入必杀 (1=1) -> 绝对阻断
         if (ast.hasAlwaysTrueCondition) {
-            return 100.0; // 直接拉满
+            return 100.0;
         }
 
-        // 规则 2: DDL 高危操作 (DROP/TRUNCATE)
+        // 规则 2: DDL 高危操作 (DROP/TRUNCATE) -> 至少 80 分
         if (lowerSql.contains("drop ") || lowerSql.contains("truncate ") || lowerSql.contains("grant ")) {
-            return Math.max(currentRisk, 80.0); // 至少 80 分
+            ruleRisk = Math.max(ruleRisk, 80.0);
         }
 
-        // 规则 3: 深度嵌套 (疑似自动化攻击)
+        // 规则 3: 深度嵌套 (疑似自动化攻击) -> 至少 60 分
         if (ast.nestedLevel >= 3) {
-            currentRisk = Math.max(currentRisk, 60.0);
+            ruleRisk = Math.max(ruleRisk, 60.0);
         }
 
-        // 规则 4: 复杂关联 (疑似 DoS)
+        // 规则 4: 复杂关联 (疑似 DoS) -> 至少 50 分
         if (ast.joinCount >= 3) {
-            currentRisk = Math.max(currentRisk, 50.0);
+            ruleRisk = Math.max(ruleRisk, 50.0);
         }
 
-        return currentRisk;
+        return ruleRisk;
     }
 
     private void updateRiskState(String userId, double riskScore) {

@@ -199,3 +199,17 @@
 #- !BROADCAST
 #  tables:
 #    - t_address
+databaseName: logic_db
+
+dataSources:
+  ds_0:
+    url: jdbc:mysql://127.0.0.1:3306/deepaudit_biz?serverTimezone=Asia/Shanghai&useSSL=false
+    username: root
+    password: 1740084968
+    connectionTimeoutMilliseconds: 30000
+
+rules:
+  - !SINGLE
+    tables:
+      - "*.*"
+    defaultDataSource: ds_0
